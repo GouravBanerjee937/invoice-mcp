@@ -26,6 +26,7 @@ Guardrails built in:
   * Friendly errors — API problems are relayed in plain language, not stack traces.
 """
 
+import base64
 import json
 import os
 import smtplib
@@ -67,6 +68,13 @@ SMTP_USER = os.environ.get("SMTP_USER")
 SMTP_PASSWORD = os.environ.get("SMTP_PASSWORD")
 # The "From" address. For Resend, use a verified domain or "onboarding@resend.dev".
 FROM_EMAIL = os.environ.get("FROM_EMAIL") or SMTP_USER or "onboarding@resend.dev"
+
+# --- Razorpay settings (USE TEST-MODE KEYS: they begin with rzp_test_) ---
+RAZORPAY_KEY_ID = os.environ.get("RAZORPAY_KEY_ID")
+RAZORPAY_KEY_SECRET = os.environ.get("RAZORPAY_KEY_SECRET")
+RAZORPAY_API_BASE = "https://api.razorpay.com/v1"
+# Refunds move REAL money, so they stay OFF unless you explicitly turn them on.
+RAZORPAY_ENABLE_REFUNDS = os.environ.get("RAZORPAY_ENABLE_REFUNDS", "").lower() == "true"
 
 _creates_this_session = 0
 
@@ -235,6 +243,79 @@ def _valid_date(text: str) -> bool:
         return True
     except (ValueError, TypeError):
         return False
+
+
+# ---------------------------------------------------------------------------
+# Razorpay helpers (payments API — HTTP Basic auth with key id + secret)
+# ---------------------------------------------------------------------------
+def _rzp_configured() -> bool:
+    return bool(RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET)
+
+
+def _rzp_auth_header() -> dict:
+    token = base64.b64encode(f"{RAZORPAY_KEY_ID}:{RAZORPAY_KEY_SECRET}".encode()).decode()
+    return {"Authorization": f"Basic {token}"}
+
+
+def _rupees(paise):
+    """Razorpay amounts are in paise (₹1 = 100 paise). Show rupees for readability."""
+    try:
+        return round(int(paise) / 100, 2)
+    except (TypeError, ValueError):
+        return paise
+
+
+def _rzp_not_setup_error():
+    return ("Razorpay isn't set up yet. Set RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET "
+            "(use TEST-mode keys, starting rzp_test_) on the server.")
+
+
+def _rzp_get(path: str, params: dict | None = None):
+    """GET from the Razorpay API. Returns (data, None) or (None, friendly_error)."""
+    if not _rzp_configured():
+        return None, _rzp_not_setup_error()
+    url = RAZORPAY_API_BASE + path
+    if params:
+        clean = {k: v for k, v in params.items() if v is not None}
+        if clean:
+            url += "?" + urllib.parse.urlencode(clean)
+    req = urllib.request.Request(url, headers=_rzp_auth_header())
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return json.loads(resp.read().decode("utf-8")), None
+    except urllib.error.HTTPError as e:
+        try:
+            msg = json.loads(e.read().decode()).get("error", {}).get("description") or str(e)
+        except Exception:
+            msg = str(e)
+        return None, f"Razorpay rejected the request ({e.code}): {msg}"
+    except urllib.error.URLError as e:
+        return None, f"Could not reach Razorpay. Check your internet/keys.  [{e}]"
+    except Exception as e:
+        return None, f"Unexpected error calling Razorpay: {e}"
+
+
+def _rzp_post(path: str, payload: dict):
+    """POST to the Razorpay API. Returns (data, None) or (None, friendly_error)."""
+    if not _rzp_configured():
+        return None, _rzp_not_setup_error()
+    data = json.dumps(payload).encode("utf-8")
+    headers = _rzp_auth_header()
+    headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(RAZORPAY_API_BASE + path, data=data, method="POST", headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return json.loads(resp.read().decode("utf-8")), None
+    except urllib.error.HTTPError as e:
+        try:
+            msg = json.loads(e.read().decode()).get("error", {}).get("description") or str(e)
+        except Exception:
+            msg = str(e)
+        return None, f"Razorpay rejected the request ({e.code}): {msg}"
+    except urllib.error.URLError as e:
+        return None, f"Could not reach Razorpay. Check your internet/keys.  [{e}]"
+    except Exception as e:
+        return None, f"Unexpected error calling Razorpay: {e}"
 
 
 # ---------------------------------------------------------------------------
@@ -731,6 +812,293 @@ def delete_invoice(number: str, restore_stock: bool = True) -> dict:
     return {"message": f"Invoice {number} deleted.",
             "deleted_invoice": inv,
             "stock_restored": restored}
+
+
+# ---------------------------------------------------------------------------
+# RAZORPAY TOOLS  (the payments side of the business)
+# ---------------------------------------------------------------------------
+# Razorpay amounts are always in PAISE (₹1 = 100 paise). Read tools convert to
+# rupees for readability; write tools accept rupees and convert for you.
+
+def _fmt_ts(unix):
+    try:
+        return datetime.fromtimestamp(int(unix)).isoformat(timespec="seconds")
+    except (TypeError, ValueError):
+        return None
+
+
+def _fmt_payment(p: dict) -> dict:
+    return {
+        "id": p.get("id"),
+        "amount_rupees": _rupees(p.get("amount")),
+        "currency": p.get("currency"),
+        "status": p.get("status"),
+        "method": p.get("method"),
+        "email": p.get("email"),
+        "contact": p.get("contact"),
+        "order_id": p.get("order_id"),
+        "created_at": _fmt_ts(p.get("created_at")),
+        "description": p.get("description"),
+    }
+
+
+@mcp.tool()
+def razorpay_list_payments(count: int = 10, status: str | None = None) -> dict:
+    """READ-ONLY (Razorpay). List recent payments collected through Razorpay.
+
+    Filters (optional):
+      count  : how many recent payments to fetch (1-100, default 10)
+      status : only show payments with this status
+               (created / authorized / captured / refunded / failed)
+    Amounts are shown in rupees. Changes nothing.
+    """
+    try:
+        count = max(1, min(int(count), 100))
+    except (TypeError, ValueError):
+        count = 10
+    data, err = _rzp_get("/payments", {"count": count})
+    if err:
+        _log("razorpay_list_payments", {"count": count, "status": status}, "error", err)
+        return {"error": err}
+    items = data.get("items", [])
+    if status:
+        items = [p for p in items if (p.get("status") or "").lower() == status.lower()]
+    out = [_fmt_payment(p) for p in items]
+    _log("razorpay_list_payments", {"count": count, "status": status}, "ok", f"{len(out)} returned")
+    return {"count": len(out), "payments": out}
+
+
+@mcp.tool()
+def razorpay_get_payment(payment_id: str) -> dict:
+    """READ-ONLY (Razorpay). Fetch one payment by its id (looks like pay_XXXXXXXX)."""
+    if not payment_id or not str(payment_id).strip():
+        return {"error": "A payment id is required (looks like pay_XXXXXXXX)."}
+    data, err = _rzp_get(f"/payments/{urllib.parse.quote(str(payment_id).strip())}")
+    if err:
+        _log("razorpay_get_payment", {"payment_id": payment_id}, "error", err)
+        return {"error": err}
+    _log("razorpay_get_payment", {"payment_id": payment_id}, "ok")
+    return {"payment": _fmt_payment(data)}
+
+
+@mcp.tool()
+def razorpay_list_orders(count: int = 10) -> dict:
+    """READ-ONLY (Razorpay). List recent orders (requests to collect a payment)."""
+    try:
+        count = max(1, min(int(count), 100))
+    except (TypeError, ValueError):
+        count = 10
+    data, err = _rzp_get("/orders", {"count": count})
+    if err:
+        _log("razorpay_list_orders", {"count": count}, "error", err)
+        return {"error": err}
+    out = [{
+        "id": o.get("id"),
+        "amount_rupees": _rupees(o.get("amount")),
+        "amount_paid_rupees": _rupees(o.get("amount_paid")),
+        "currency": o.get("currency"),
+        "status": o.get("status"),
+        "receipt": o.get("receipt"),
+        "created_at": _fmt_ts(o.get("created_at")),
+    } for o in data.get("items", [])]
+    _log("razorpay_list_orders", {"count": count}, "ok", f"{len(out)} returned")
+    return {"count": len(out), "orders": out}
+
+
+@mcp.tool()
+def razorpay_list_refunds(count: int = 10) -> dict:
+    """READ-ONLY (Razorpay). List recent refunds issued."""
+    try:
+        count = max(1, min(int(count), 100))
+    except (TypeError, ValueError):
+        count = 10
+    data, err = _rzp_get("/refunds", {"count": count})
+    if err:
+        _log("razorpay_list_refunds", {"count": count}, "error", err)
+        return {"error": err}
+    out = [{
+        "id": r.get("id"),
+        "amount_rupees": _rupees(r.get("amount")),
+        "currency": r.get("currency"),
+        "status": r.get("status"),
+        "payment_id": r.get("payment_id"),
+        "created_at": _fmt_ts(r.get("created_at")),
+    } for r in data.get("items", [])]
+    _log("razorpay_list_refunds", {"count": count}, "ok", f"{len(out)} returned")
+    return {"count": len(out), "refunds": out}
+
+
+@mcp.tool()
+def razorpay_list_settlements(count: int = 10) -> dict:
+    """READ-ONLY (Razorpay). List recent settlements (money Razorpay paid to your bank)."""
+    try:
+        count = max(1, min(int(count), 100))
+    except (TypeError, ValueError):
+        count = 10
+    data, err = _rzp_get("/settlements", {"count": count})
+    if err:
+        _log("razorpay_list_settlements", {"count": count}, "error", err)
+        return {"error": err}
+    out = [{
+        "id": s.get("id"),
+        "amount_rupees": _rupees(s.get("amount")),
+        "status": s.get("status"),
+        "created_at": _fmt_ts(s.get("created_at")),
+    } for s in data.get("items", [])]
+    _log("razorpay_list_settlements", {"count": count}, "ok", f"{len(out)} returned")
+    return {"count": len(out), "settlements": out}
+
+
+# --- Razorpay WRITE tools (host shows a confirmation prompt before each) ---
+_rzp_writes_this_session = 0
+
+
+def _rzp_write_guard(tool: str, inputs: dict):
+    """Shared checks for Razorpay write tools. Returns an error dict, or None if OK."""
+    if not _rzp_configured():
+        return {"error": _rzp_not_setup_error()}
+    if _rzp_writes_this_session >= MAX_CREATES_PER_SESSION:
+        _log(tool, inputs, "rejected", "session cap")
+        return {"error": f"Safety cap reached: at most {MAX_CREATES_PER_SESSION} "
+                         f"Razorpay writes per session. Restart the server to reset."}
+    return None
+
+
+@mcp.tool()
+def razorpay_create_order(amount_rupees: float, receipt: str | None = None,
+                          currency: str = "INR") -> dict:
+    """WRITES (Razorpay) — creates an ORDER: a request to collect a given amount.
+
+    An order does NOT move money by itself; it's the first step before a customer
+    pays. The host shows a confirmation prompt before this runs.
+
+    Required:
+      amount_rupees : amount to collect, in rupees (e.g. 499.00)
+    Optional:
+      receipt  : your own reference (e.g. an invoice number)
+      currency : default INR
+    """
+    global _rzp_writes_this_session
+    inputs = {"amount_rupees": amount_rupees, "receipt": receipt, "currency": currency}
+    guard = _rzp_write_guard("razorpay_create_order", inputs)
+    if guard:
+        return guard
+    try:
+        paise = int(round(float(amount_rupees) * 100))
+    except (TypeError, ValueError):
+        return {"error": "amount_rupees must be a number (e.g. 499.00)."}
+    if paise <= 0:
+        return {"error": "amount_rupees must be greater than 0."}
+    payload = {"amount": paise, "currency": (currency or "INR").upper()}
+    if receipt:
+        payload["receipt"] = str(receipt).strip()
+    data, err = _rzp_post("/orders", payload)
+    if err:
+        _log("razorpay_create_order", inputs, "error", err)
+        return {"error": err}
+    _rzp_writes_this_session += 1
+    _log("razorpay_create_order", inputs, "ok", data.get("id"))
+    return {"message": "Razorpay order created.",
+            "order": {"id": data.get("id"),
+                      "amount_rupees": _rupees(data.get("amount")),
+                      "currency": data.get("currency"),
+                      "status": data.get("status"),
+                      "receipt": data.get("receipt")}}
+
+
+@mcp.tool()
+def razorpay_create_payment_link(amount_rupees: float, customer_name: str | None = None,
+                                 customer_email: str | None = None,
+                                 description: str | None = None) -> dict:
+    """WRITES (Razorpay) — creates a shareable PAYMENT LINK asking a customer to pay.
+
+    Creating the link does not move money; the customer pays via the link. The host
+    shows a confirmation prompt before this runs.
+
+    Required:
+      amount_rupees : amount to request, in rupees
+    Optional:
+      customer_name, customer_email, description
+    """
+    global _rzp_writes_this_session
+    inputs = {"amount_rupees": amount_rupees, "customer_email": customer_email}
+    guard = _rzp_write_guard("razorpay_create_payment_link", inputs)
+    if guard:
+        return guard
+    try:
+        paise = int(round(float(amount_rupees) * 100))
+    except (TypeError, ValueError):
+        return {"error": "amount_rupees must be a number (e.g. 499.00)."}
+    if paise <= 0:
+        return {"error": "amount_rupees must be greater than 0."}
+    payload = {"amount": paise, "currency": "INR"}
+    if description:
+        payload["description"] = str(description).strip()
+    customer = {}
+    if customer_name:
+        customer["name"] = str(customer_name).strip()
+    if customer_email:
+        if not _looks_like_email(customer_email):
+            return {"error": f"'{customer_email}' doesn't look like a valid email."}
+        customer["email"] = str(customer_email).strip()
+    if customer:
+        payload["customer"] = customer
+    data, err = _rzp_post("/payment_links", payload)
+    if err:
+        _log("razorpay_create_payment_link", inputs, "error", err)
+        return {"error": err}
+    _rzp_writes_this_session += 1
+    _log("razorpay_create_payment_link", inputs, "ok", data.get("id"))
+    return {"message": "Payment link created.",
+            "payment_link": {"id": data.get("id"),
+                             "short_url": data.get("short_url"),
+                             "amount_rupees": _rupees(data.get("amount")),
+                             "status": data.get("status")}}
+
+
+@mcp.tool()
+def razorpay_create_refund(payment_id: str, amount_rupees: float | None = None) -> dict:
+    """MOVES MONEY (Razorpay) — refunds a captured payment back to the customer.
+
+    DISABLED by default. To allow it, set RAZORPAY_ENABLE_REFUNDS=true on the
+    server. Even then, the host shows a confirmation prompt every time.
+
+    Required:
+      payment_id : the payment to refund (pay_XXXXXXXX)
+    Optional:
+      amount_rupees : partial refund in rupees; omit to refund the full amount
+    """
+    global _rzp_writes_this_session
+    inputs = {"payment_id": payment_id, "amount_rupees": amount_rupees}
+    if not RAZORPAY_ENABLE_REFUNDS:
+        _log("razorpay_create_refund", inputs, "rejected", "refunds disabled")
+        return {"error": ("Refunds are turned OFF. They move real money, so this tool "
+                          "is disabled unless you set RAZORPAY_ENABLE_REFUNDS=true on "
+                          "the server — and you should trigger refunds yourself.")}
+    guard = _rzp_write_guard("razorpay_create_refund", inputs)
+    if guard:
+        return guard
+    if not payment_id or not str(payment_id).strip():
+        return {"error": "A payment id is required (pay_XXXXXXXX)."}
+    payload: dict = {}
+    if amount_rupees is not None:
+        try:
+            payload["amount"] = int(round(float(amount_rupees) * 100))
+        except (TypeError, ValueError):
+            return {"error": "amount_rupees must be a number."}
+        if payload["amount"] <= 0:
+            return {"error": "amount_rupees must be greater than 0."}
+    data, err = _rzp_post(f"/payments/{urllib.parse.quote(str(payment_id).strip())}/refund", payload)
+    if err:
+        _log("razorpay_create_refund", inputs, "error", err)
+        return {"error": err}
+    _rzp_writes_this_session += 1
+    _log("razorpay_create_refund", inputs, "ok", data.get("id"))
+    return {"message": "Refund created.",
+            "refund": {"id": data.get("id"),
+                       "amount_rupees": _rupees(data.get("amount")),
+                       "status": data.get("status"),
+                       "payment_id": data.get("payment_id")}}
 
 
 if __name__ == "__main__":

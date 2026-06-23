@@ -3,3 +3,4 @@ __pycache__/
 *.pyc
 mcp_actions.log
 .DS_Store
+set_keys.sh
